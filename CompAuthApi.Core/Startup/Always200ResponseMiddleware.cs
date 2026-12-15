@@ -20,6 +20,8 @@ namespace CompAuthApi.Core.Startup
       "/api/mobile-auth",
       "/api/admin/authenticator-recovery",
       "/api/auth/2fa-recovery",
+      "/api/auth/company/",
+      "/api/auth/logout",
       "/api/auth/session/validate",
       "/api/auth/password-recovery"
     };

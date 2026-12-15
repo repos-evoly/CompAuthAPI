@@ -54,6 +54,8 @@ namespace CompAuthApi.Core.Startup
         recoveryProtection.PersistKeysToFileSystem(new DirectoryInfo(recoveryKeysPath));
       builder.Services.AddHttpClient("AuthenticatorReenrollmentBank", client => client.Timeout = TimeSpan.FromSeconds(8))
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+      builder.Services.AddHttpClient("CompanyWebAccess", client => client.Timeout = TimeSpan.FromSeconds(8))
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
       builder.Services.AddHttpContextAccessor();
       builder.Services.AddScoped<IDeviceAdministrationService, DeviceAdministrationService>();
       builder.Services.AddScoped<IDeviceAttestationValidator, DeviceAttestationValidator>();
@@ -177,6 +179,8 @@ namespace CompAuthApi.Core.Startup
                     context.Fail("Authentication session is missing.");
                     return;
                   }
+                  if (context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<SessionLogout>() is not null)
+                    return;
 
                   var db = context.HttpContext.RequestServices.GetRequiredService<CompAuthApiDbContext>();
                   var now = DateTimeOffset.UtcNow;
