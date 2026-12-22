@@ -24,6 +24,39 @@ namespace CompAuthApi.Tests;
 
 public sealed class CompanyWebSignInTests
 {
+    [Theory]
+    [InlineData("missingsDocuments")]
+    [InlineData("missingInformation")]
+    [InlineData("missingKyc")]
+    [InlineData("underReview")]
+    [InlineData("rejected")]
+    [InlineData("inactiveUser")]
+    public async Task MobileBlockReturnsExplanationWithoutSessionOrCompletionGrant(string status)
+    {
+        await using var test = await Fixture.Create();
+        test.Gate.Status = status;
+        test.Gate.Scope = "documents";
+        var context = test.Request("phone");
+        context.SetEndpoint(new Endpoint(null, new EndpointMetadataCollection(new MobileAuthEndpoints.CompanySignIn()), "mobile"));
+        var result = Json(await test.Verify(context, 0));
+        var block = result.GetProperty("companyBlock");
+        Assert.Equal(status, block.GetProperty("status").GetString());
+        Assert.Equal("Bank explanation", block.GetProperty("message").GetString());
+        Assert.False(result.TryGetProperty("accessToken", out _));
+        Assert.False(result.TryGetProperty("completionToken", out _));
+        Assert.Empty(await test.Db.UserSessions.ToListAsync());
+
+        test.Gate.Status = "approved";
+        test.Gate.Scope = null;
+        var approved = await test.Verify(context, 1);
+        Assert.True(Json(approved).TryGetProperty("accessToken", out _));
+        Assert.Single(await test.Db.UserSessions.Where(s => s.IsActive).ToListAsync());
+        await AuthEndpoints.UndoMobileSignInAsync(test.Db, approved);
+        var ended = await test.Db.UserSessions.AsNoTracking().SingleAsync();
+        Assert.False(ended.IsActive);
+        Assert.Null(ended.RefreshToken);
+    }
+
     private const string Secret = "JBSWY3DPEHPK3PXP";
     private const string Password = "test-password";
     private static readonly IConfiguration Config = new ConfigurationBuilder().AddInMemoryCollection(

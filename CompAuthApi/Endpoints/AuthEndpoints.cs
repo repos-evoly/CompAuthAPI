@@ -212,7 +212,7 @@ namespace CompAuthApi.Endpoints
             if (geoFenceEvaluation.Error != null)
                 return TypedResults.Ok(geoFenceEvaluation.Error);
 
-            if (CompanyWebAccess.AppliesTo(httpContext))
+            if (IsCompanySignIn(httpContext))
                 return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId);
 
             var loginResponse = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId, now);
@@ -281,7 +281,7 @@ namespace CompAuthApi.Endpoints
             if (geoFenceEvaluation.Error != null)
                 return TypedResults.Ok(geoFenceEvaluation.Error);
 
-            if (CompanyWebAccess.AppliesTo(httpContext))
+            if (IsCompanySignIn(httpContext))
                 return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
                     requestedDeviceId, user.UserSecurity.TwoFactorSecretKey, enroll: true);
 
@@ -343,7 +343,7 @@ namespace CompAuthApi.Endpoints
             if (geoFenceEvaluation.Error != null)
                 return TypedResults.Ok(geoFenceEvaluation.Error);
 
-            if (CompanyWebAccess.AppliesTo(httpContext))
+            if (IsCompanySignIn(httpContext))
                 return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
                     requestedDeviceId, verifiedSecret);
 
@@ -381,11 +381,15 @@ namespace CompAuthApi.Endpoints
             401, "AUTH_COMPANY_PROOF_REQUIRED", "Sign in again to verify your authenticator.",
             "سجّل الدخول مرة أخرى للتحقق من تطبيق المصادقة.", null), statusCode: 401);
 
+        private static bool IsCompanySignIn(HttpContext context) =>
+            CompanyWebAccess.AppliesTo(context) || MobileAuthEndpoints.IsCompanySignIn(context);
+
         private static async Task<IResult> FinishCompanySignInAsync(
             CompAuthApiDbContext db, IConfiguration config, IGeoFenceService geoFenceService,
             GeoFenceEvaluationDto geoFenceEvaluation, HttpContext context, User user, string deviceId,
             string? verifiedSecret = null, bool enroll = false)
         {
+            var mobile = MobileAuthEndpoints.IsCompanySignIn(context);
             var decision = await CompanyWebAccess.ReadAsync(context, config, user);
             if (decision is null || (decision.Status == "approved" && decision.Profile is null))
                 return TypedResults.Json(BuildAuthError(503, "AUTH_COMPANY_STATUS_UNAVAILABLE",
@@ -417,6 +421,7 @@ namespace CompAuthApi.Endpoints
                 {
                     await db.SaveChangesAsync(context.RequestAborted);
                     await transaction.CommitAsync(context.RequestAborted);
+                    if (mobile) return TypedResults.Ok(new { companyBlock = new { decision.Status, decision.Message } });
                     return TypedResults.Ok(new
                     {
                         CompanyAccess = decision, DeviceId = deviceId,
@@ -427,6 +432,7 @@ namespace CompAuthApi.Endpoints
                 var session = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation,
                     context, current, deviceId, now);
                 await transaction.CommitAsync(context.RequestAborted);
+                if (mobile) return TypedResults.Ok(session);
                 return TypedResults.Ok(session with { CompanyAccess = decision });
             });
         }
@@ -448,7 +454,27 @@ namespace CompAuthApi.Endpoints
                 !IsSafeToken(sessionId))
                 return Results.Unauthorized();
 
-            var ended = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            var ended = await EndSessionAsync(db, userId, sessionId!);
+            if (!ended) return Results.NotFound();
+            var cookies = new CookieOptions { Path = "/", Secure = true, SameSite = SameSiteMode.None };
+            foreach (var name in new[] { "accessToken", "refreshToken", "kycToken", SessionCookieName })
+                httpContext.Response.Cookies.Delete(name, cookies);
+            return Results.Ok(new { success = true });
+        }
+
+        // Only a session just issued by this sign-in may be compensated if device binding fails.
+        internal static async Task UndoMobileSignInAsync(CompAuthApiDbContext db, IResult result)
+        {
+            if (result is not IValueHttpResult { Value: SessionTokenResponse session }) return;
+            db.ChangeTracker.Clear();
+            var userId = await db.UserSessions.AsNoTracking()
+                .Where(s => s.SessionId == session.SessionId && s.DeviceId == session.DeviceId)
+                .Select(s => (int?)s.UserId).SingleOrDefaultAsync();
+            if (userId.HasValue) await EndSessionAsync(db, userId.Value, session.SessionId);
+        }
+
+        private static Task<bool> EndSessionAsync(CompAuthApiDbContext db, int userId, string sessionId) =>
+            db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
             {
                 await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
                 var ownedSession = db.UserSessions.Where(s => s.SessionId == sessionId && s.UserId == userId);
@@ -468,13 +494,6 @@ namespace CompAuthApi.Endpoints
                 await transaction.CommitAsync();
                 return true;
             });
-
-            if (!ended) return Results.NotFound();
-            var cookies = new CookieOptions { Path = "/", Secure = true, SameSite = SameSiteMode.None };
-            foreach (var name in new[] { "accessToken", "refreshToken", "kycToken", SessionCookieName })
-                httpContext.Response.Cookies.Delete(name, cookies);
-            return Results.Ok(new { success = true });
-        }
 
         public static async Task<IResult> Heartbeat(CompAuthApiDbContext db, HttpContext httpContext)
         {

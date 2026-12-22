@@ -15,6 +15,10 @@ namespace CompAuthApi.Endpoints;
 
 public sealed partial class MobileAuthEndpoints : IEndpoints
 {
+    internal sealed class CompanySignIn { }
+    internal static bool IsCompanySignIn(HttpContext context) =>
+        context.GetEndpoint()?.Metadata.GetMetadata<CompanySignIn>() is not null;
+
     private const string DeviceCookieName = "authDeviceId";
     private const string EnablePurpose = "enable_2fa";
     private const string VerifyPurpose = "verify_2fa";
@@ -27,25 +31,25 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
             .RequireAuthorization(
                 ServiceAuthenticationDefaults.RequireMobileBffServicePolicy);
 
-        mobile.MapPost("/login", Login)
+        mobile.MapPost("/login", Login).WithMetadata(new CompanySignIn())
             .RequireRateLimiting("mobile-auth-sensitive");
         mobile.MapPost("/2fa/setup", SetupTwoFactor)
             .RequireRateLimiting("mobile-auth-sensitive");
-        mobile.MapPost("/2fa/verify", VerifyTwoFactor)
+        mobile.MapPost("/2fa/verify", VerifyTwoFactor).WithMetadata(new CompanySignIn())
             .RequireRateLimiting("mobile-auth-sensitive");
-        mobile.MapPost("/2fa/verify-initial", VerifyInitialTwoFactor)
+        mobile.MapPost("/2fa/verify-initial", VerifyInitialTwoFactor).WithMetadata(new CompanySignIn())
             .RequireRateLimiting("mobile-auth-sensitive");
         MapReenrollment(mobile);
-        mobile.MapPost("/forgot-password", ForgotPassword)
+        mobile.MapPost("/forgot-password", PasswordRecoveryEndpoints.Verify)
             .RequireRateLimiting("mobile-auth-sensitive");
-        mobile.MapPost("/reset-password", ResetPassword)
+        mobile.MapPost("/reset-password", PasswordRecoveryEndpoints.Complete)
             .RequireRateLimiting("mobile-auth-sensitive");
         mobile.MapPost("/refresh-token", RefreshToken)
             .RequireRateLimiting("mobile-auth-standard");
         mobile.MapGet("/users/{authUserId:int}/identity", GetMobileUserIdentity)
             .RequireRateLimiting("mobile-auth-standard");
 
-        mobile.MapPost("/logout", AuthEndpoints.Logout)
+        mobile.MapPost("/logout", AuthEndpoints.Logout).WithMetadata(new SessionLogout())
             .RequireAuthorization(
                 ServiceAuthenticationDefaults.RequireCompanyUserAndMobileBffServicePolicy)
             .RequireRateLimiting("mobile-auth-standard");
@@ -104,6 +108,7 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
             return result;
         }
 
+        if (response["companyBlock"] is not null) return result;
         string? purpose = null;
         if (ReadBoolean(response, "requiresTwoFactorEnable"))
         {
@@ -125,6 +130,7 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
             response["challengeExpiresIn"] = challenge.ExpiresIn;
         }
 
+        if (purpose is null && response["accessToken"] is null) return result;
         if (deviceAuthorization is not null)
         {
             try
@@ -138,12 +144,13 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
             }
             catch (Exception exception)
             {
+                await AuthEndpoints.UndoMobileSignInAsync(db, result);
                 return MapDeviceException(exception);
             }
         }
 
         if (purpose is not null) return Results.Json(response);
-        return await CompletePasswordResultAsync(result, deviceSecurity, request.DeviceId,
+        return await CompletePasswordResultAsync(db, result, deviceSecurity, request.DeviceId,
             request.Platform, request.Login, httpContext.RequestAborted);
     }
 
@@ -226,7 +233,7 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
                 Token = request.Token
             });
         return await CompleteTwoFactorResultAsync(
-            result,
+            db, result,
             deviceAuthorization,
             deviceSecurity,
             request,
@@ -280,22 +287,12 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
                 Token = request.Token
             });
         return await CompleteTwoFactorResultAsync(
-            result,
+            db, result,
             deviceAuthorization,
             deviceSecurity,
             request,
             httpContext.RequestAborted);
     }
-
-    private static Task<IResult> ForgotPassword(
-        CompAuthApiDbContext db,
-        [FromBody] ForgotPasswordDto request) =>
-        AuthEndpoints.CustomerForgotPassword(db, request);
-
-    private static Task<IResult> ResetPassword(
-        CompAuthApiDbContext db,
-        ResetPasswordDto request) =>
-        AuthEndpoints.ResetPassword(db, request);
 
     private static Task<IResult> RefreshToken(
         CompAuthApiDbContext db,
@@ -382,19 +379,16 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
         response[propertyName]?.GetValue<bool>() == true;
 
     private static async Task<IResult> CompleteTwoFactorResultAsync(
-        IResult result,
+        CompAuthApiDbContext db, IResult result,
         DeviceLoginAuthorization? authorization,
         IDeviceSecurityService deviceSecurity,
         MobileVerifyTwoFactorDto request,
         CancellationToken cancellationToken)
     {
         if (authorization is null)
-            return await CompletePasswordResultAsync(result, deviceSecurity, request.DeviceId,
+            return await CompletePasswordResultAsync(db, result, deviceSecurity, request.DeviceId,
                 request.Platform, request.Login, cancellationToken);
-        if (!TryReadResult(result, out var response))
-        {
-            return result;
-        }
+        if (!TryReadResult(result, out var response) || response["accessToken"] is null) return result;
 
         try
         {
@@ -408,12 +402,13 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
         }
         catch (Exception exception)
         {
+            await AuthEndpoints.UndoMobileSignInAsync(db, result);
             return MapDeviceException(exception);
         }
     }
 
     private static async Task<IResult> CompletePasswordResultAsync(
-        IResult result, IDeviceSecurityService service, string installationId,
+        CompAuthApiDbContext db, IResult result, IDeviceSecurityService service, string installationId,
         string? platform, string login, CancellationToken cancellationToken)
     {
         if (!TryReadResult(result, out var response) || response["accessToken"] is null) return result;
@@ -423,7 +418,11 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
                 installationId, platform ?? string.Empty, login,
                 JsonSerializer.SerializeToElement(response, WebJson), cancellationToken));
         }
-        catch (Exception exception) { return MapDeviceException(exception); }
+        catch (Exception exception)
+        {
+            await AuthEndpoints.UndoMobileSignInAsync(db, result);
+            return MapDeviceException(exception);
+        }
     }
 
     private static IResult MapDeviceException(Exception exception) => exception switch
