@@ -16,7 +16,7 @@ namespace CompAuthApi.Endpoints
         {
             var users = app.MapGroup("/api/users").RequireAuthorization("requireAuthUser");
 
-            users.MapGet("/", GetAll)
+            users.MapGet("/", GetAll).RequireAuthorization("AdminSession")
                 .WithName("GetUsers")
                 .Produces<IEnumerable<UserDto>>(200);
 
@@ -25,24 +25,25 @@ namespace CompAuthApi.Endpoints
                 .Produces<UserDto>(200)
                 .Produces(404);
 
-            users.MapPost("/", Create)
+            users.MapPost("/", Create).RequireAuthorization("AdminSession")
                 .WithName("CreateUser")
                 .Accepts<EditUserDto>("application/json")
                 .Produces<UserDto>(201)
                 .Produces(400);
 
-            users.MapPut("/{id:int}", Update)
+            users.MapPut("/{id:int}", Update).RequireAuthorization("AdminSession")
                 .WithName("UpdateUser")
                 .Accepts<EditUserDto>("application/json")
                 .Produces<UserDto>(200)
                 .Produces(400);
 
-            users.MapDelete("/{id:int}", Delete)
+            users.MapDelete("/{id:int}", Delete).RequireAuthorization("AdminSession")
                 .WithName("DeleteUser")
                 .Produces(204)
                 .Produces(400);
 
-            users.MapPatch("/{id:int}/security", UpdateUserSecurity)
+            users.MapPatch("/{id:int}/security", UpdateUserSecurity).RequireAuthorization("AdminSession")
+                .RequireAuthorization(policy => policy.RequireRole("Admin", "SuperAdmin"))
                 .WithName("UpdateUserSecurity")
                 .Accepts<UpdateUserSecurityDto>("application/json")
                 .Produces(200)
@@ -61,7 +62,6 @@ namespace CompAuthApi.Endpoints
                 Active = user.Active,
                 Role = user.Role?.TitleLT,
                 IsTwoFactorEnabled = user.UserSecurity?.IsTwoFactorEnabled ?? false,
-                PasswordResetToken = user.UserSecurity?.PasswordResetToken,
                 LastLogin = user.UserSecurity?.LastLogin,
                 LastLogout = user.UserSecurity?.LastLogout,
             }).ToList();
@@ -81,7 +81,6 @@ namespace CompAuthApi.Endpoints
                 Active = user.Active,
                 Role = user.Role?.TitleLT,
                 IsTwoFactorEnabled = user.UserSecurity?.IsTwoFactorEnabled ?? false,
-                PasswordResetToken = user.UserSecurity?.PasswordResetToken,
                 LastLogin = user.UserSecurity?.LastLogin,
                 LastLogout = user.UserSecurity?.LastLogout,
             };

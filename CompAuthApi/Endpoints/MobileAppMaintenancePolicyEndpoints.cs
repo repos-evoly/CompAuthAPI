@@ -11,7 +11,7 @@ public sealed class MobileAppMaintenancePolicyEndpoints : IEndpoints
     public void RegisterEndpoints(WebApplication app)
     {
         var admin = app.MapGroup("/api/settings/mobile-app-maintenance")
-            .RequireAuthorization("requireAuthUser")
+            .RequireAuthorization("AdminSession")
             .RequireAuthorization(policy => policy.RequireRole("Admin"));
         admin.MapGet("", ReadAdmin);
         admin.MapPut("", Update);

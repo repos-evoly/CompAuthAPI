@@ -335,11 +335,9 @@ namespace CompAuthApi.Core.Services
 
         private static ClientIpInfo GetClientIpInfo(HttpContext httpContext)
         {
-            var xForwardedFor = httpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+            var xForwardedFor = httpContext.Items["VerifiedClientIp"] as string;
             var remoteIp = httpContext.Connection.RemoteIpAddress?.ToString();
-            var selectedIp = !string.IsNullOrWhiteSpace(xForwardedFor)
-                ? xForwardedFor.Split(',').FirstOrDefault()?.Trim()
-                : remoteIp;
+            var selectedIp = xForwardedFor ?? remoteIp;
 
             return new ClientIpInfo(
                 TrimToLength(xForwardedFor, 512),

@@ -13,6 +13,7 @@ namespace CompAuthApi.Data.Context
         public CompAuthApiDbContext() { }
 
 
+        public DbSet<BrowserProofUse> BrowserProofUses => Set<BrowserProofUse>();
         public DbSet<User> Users => Set<User>();
         public DbSet<AuthenticatorActionGrant> AuthenticatorActionGrants => Set<AuthenticatorActionGrant>();
         public DbSet<AuthenticatorUsedStep> AuthenticatorUsedSteps => Set<AuthenticatorUsedStep>();
@@ -25,6 +26,8 @@ namespace CompAuthApi.Data.Context
         public DbSet<MobileAppUpdatePolicy> MobileAppUpdatePolicies => Set<MobileAppUpdatePolicy>();
         public DbSet<MobileAppMaintenancePolicy> MobileAppMaintenancePolicies => Set<MobileAppMaintenancePolicy>();
         public DbSet<CompanyMobileAccessPolicy> CompanyMobileAccessPolicies => Set<CompanyMobileAccessPolicy>();
+        public DbSet<SecurityAuditEvent> SecurityAuditEvents => Set<SecurityAuditEvent>();
+        public DbSet<ConsumedRefreshToken> ConsumedRefreshTokens => Set<ConsumedRefreshToken>();
         public DbSet<UserSession> UserSessions => Set<UserSession>();
         public DbSet<GeoFenceSetting> GeoFenceSettings => Set<GeoFenceSetting>();
         public DbSet<GeoFenceCountryRule> GeoFenceCountryRules => Set<GeoFenceCountryRule>();

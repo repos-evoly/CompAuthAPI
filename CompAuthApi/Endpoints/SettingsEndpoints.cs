@@ -12,7 +12,7 @@ namespace CompAuthApi.Endpoints
     {
         public void RegisterEndpoints(WebApplication app)
         {
-            var settings = app.MapGroup("/api/settings").RequireAuthorization("requireAuthUser");
+            var settings = app.MapGroup("/api/settings").RequireAuthorization("AdminSession");
 
             settings.MapGet("/", Get)
                 .WithName("GetSettings")

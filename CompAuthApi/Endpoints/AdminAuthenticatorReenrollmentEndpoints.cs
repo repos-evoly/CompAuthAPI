@@ -12,7 +12,7 @@ public sealed class AdminAuthenticatorReenrollmentEndpoints : IEndpoints
     public void RegisterEndpoints(WebApplication app)
     {
         var admin = app.MapGroup("/api/admin/authenticator-recovery")
-            .RequireAuthorization("requireAuthUser").RequireAuthorization(policy => policy.RequireRole("Admin", "SuperAdmin"));
+            .RequireAuthorization("AdminSession").RequireAuthorization(policy => policy.RequireRole("Admin", "SuperAdmin"));
         admin.MapPost("/directory", ReadDirectoryAsync);
         admin.MapGet("/username", FindUsernameAsync);
         admin.MapPost("/{authUserId:int}/{requestId:guid}/approve", ApproveAsync);
