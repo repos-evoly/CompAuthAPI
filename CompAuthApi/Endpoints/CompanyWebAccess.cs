@@ -15,21 +15,28 @@ internal sealed class CompanyWebAccess
 {
     internal const string PasswordProofHeader = "X-Company-SignIn-Proof";
     private const string Audience = "compgate-company-web-access";
-    private static readonly TimeSpan PasswordProofLifetime = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan PasswordProofLifetime = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompletionLifetime = TimeSpan.FromMinutes(20);
+
+    internal static string? BrowserKey(HttpContext context) =>
+        (context.Items[CompanyGateway.Security.BrowserRelay.Verified] as CompanyGateway.Security.BrowserRelay)?.Key;
 
     internal static bool AppliesTo(HttpContext context) =>
         context.GetEndpoint()?.Metadata.GetMetadata<CompanyWebAccess>() is not null;
 
+    internal sealed class AdminLogin { }
+    internal static bool NeedsProof(HttpContext context) =>
+        AppliesTo(context) || context.GetEndpoint()?.Metadata.GetMetadata<AdminLogin>() is not null;
+
     internal static string IssuePasswordProof(HttpContext context, User user, string deviceId) =>
-        Protector(context).Protect(PasswordProof(user, deviceId), PasswordProofLifetime);
+        Protector(context).Protect(PasswordProof(context, user, deviceId), PasswordProofLifetime);
 
     internal static bool HasPasswordProof(HttpContext context, User user, string deviceId)
     {
-        if (!AppliesTo(context)) return true;
+        if (!NeedsProof(context)) return true;
         var proof = context.Request.Headers[PasswordProofHeader].ToString();
         if (proof.Length is 0 or > 2048) return false;
-        try { return Protector(context).Unprotect(proof) == PasswordProof(user, deviceId); }
+        try { return Protector(context).Unprotect(proof) == PasswordProof(context, user, deviceId); }
         catch (CryptographicException) { return false; }
     }
 
@@ -40,10 +47,11 @@ internal sealed class CompanyWebAccess
             baseUri.Scheme is not ("http" or "https"))
             return null;
 
+        var scope = context.GetEndpoint()?.Metadata.GetMetadata<AdminLogin>() != null ? "admin-sign-in" : "sign-in";
         using var client = context.RequestServices.GetRequiredService<IHttpClientFactory>().CreateClient("CompanyWebAccess");
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "api/company-access/sign-in"));
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "api/company-access/" + scope));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",
-            IssueToken(config, user.Id, "sign-in", null, TimeSpan.FromMinutes(1)));
+            IssueToken(config, user.Id, scope, null, TimeSpan.FromMinutes(1)));
         try
         {
             using var response = await client.SendAsync(request, context.RequestAborted);
@@ -56,28 +64,29 @@ internal sealed class CompanyWebAccess
         catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested) { return null; }
     }
 
-    internal static string? IssueCompletionToken(IConfiguration config, User user, Decision decision) =>
+    internal static string? IssueCompletionToken(IConfiguration config, User user, Decision decision, string? browserKey) =>
         decision is { Completion: "documents" or "information", CompanyCode: { Length: > 0 } }
-            ? IssueToken(config, user.Id, decision.Completion, decision.CompanyCode, CompletionLifetime)
+            ? IssueToken(config, user.Id, decision.Completion, decision.CompanyCode, CompletionLifetime, browserKey)
             : null;
 
-    private static string IssueToken(IConfiguration config, int userId, string scope, string? companyCode, TimeSpan lifetime)
+    private static string IssueToken(IConfiguration config, int userId, string scope, string? companyCode, TimeSpan lifetime, string? browserKey = null)
     {
         var claims = new List<Claim> { new("sub", userId.ToString()), new("company_access", scope) };
+        if (browserKey != null) claims.Add(new Claim("browser_key", browserKey));
         if (companyCode is not null) claims.Add(new Claim("company_code", companyCode));
         var now = DateTime.UtcNow;
         var jwt = new JwtSecurityToken(
             config["Jwt:Issuer"], Audience, claims, now, now.Add(lifetime),
-            new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(config["Jwt:Key"]!)), SecurityAlgorithms.HmacSha256));
+            AccessKeys.Signer(config));
         return new JwtSecurityTokenHandler().WriteToken(jwt);
     }
 
     private static ITimeLimitedDataProtector Protector(HttpContext context) =>
         context.RequestServices.GetRequiredService<IDataProtectionProvider>()
-            .CreateProtector("CompAuth.CompanyWebAccess.PasswordProof.v1").ToTimeLimitedDataProtector();
+            .CreateProtector(AppliesTo(context) ? "CompAuth.CompanyWebAccess.PasswordProof.v2" : "CompAuth.Admin.PasswordProof.v2").ToTimeLimitedDataProtector();
 
-    private static string PasswordProof(User user, string deviceId) =>
-        $"{user.Id}:{deviceId}:{AuthenticatorRecoveryService.Hash(user.Password)}";
+    private static string PasswordProof(HttpContext context, User user, string deviceId) =>
+        $"{user.Id}:{deviceId}:{AuthenticatorRecoveryService.Hash(user.Password)}:{BrowserKey(context)}";
 
     internal sealed record Decision(string Status, string? Message, string? CompanyCode, string? Completion, Profile? Profile);
     internal sealed record Profile(string[] Accounts, bool IsCompanyAdmin, string[] Permissions,

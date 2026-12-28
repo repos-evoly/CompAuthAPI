@@ -144,6 +144,22 @@ namespace CompAuthApi.Data.Migrations
                     b.ToTable("AuthenticatorUsedSteps");
                 });
 
+            modelBuilder.Entity("CompAuthApi.Data.Models.BrowserProofUse", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("BrowserProofUses");
+                });
+
             modelBuilder.Entity("CompAuthApi.Data.Models.CompanyMobileAccessPolicy", b =>
                 {
                     b.Property<string>("CompanyCode")
@@ -165,6 +181,23 @@ namespace CompAuthApi.Data.Migrations
                     b.HasKey("CompanyCode");
 
                     b.ToTable("CompanyMobileAccessPolicies");
+                });
+
+            modelBuilder.Entity("CompAuthApi.Data.Models.ConsumedRefreshToken", b =>
+                {
+                    b.Property<string>("Hash")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<int>("SessionRowId")
+                        .HasColumnType("int");
+
+                    b.HasKey("Hash");
+
+                    b.ToTable("ConsumedRefreshTokens");
                 });
 
             modelBuilder.Entity("CompAuthApi.Data.Models.DeviceActivationCode", b =>
@@ -728,6 +761,65 @@ namespace CompAuthApi.Data.Migrations
                     b.ToTable("Role");
                 });
 
+            modelBuilder.Entity("CompAuthApi.Data.Models.SecurityAuditEvent", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("ClientIp")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("CorrelationId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset>("EventAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("EventType")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("PeerIp")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("Route")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("SessionCorrelationId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<int?>("StatusCode")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TokenId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("WafRequestId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SessionCorrelationId");
+
+                    b.HasIndex("UserId", "EventAt");
+
+                    b.ToTable("SecurityAuditEvents");
+                });
+
             modelBuilder.Entity("CompAuthApi.Data.Models.Settings", b =>
                 {
                     b.Property<int>("Id")
@@ -973,6 +1065,14 @@ namespace CompAuthApi.Data.Migrations
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
 
+                    b.Property<string>("BrowserKeyHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("ClientType")
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
 
@@ -991,14 +1091,32 @@ namespace CompAuthApi.Data.Migrations
                     b.Property<bool>("IsActive")
                         .HasColumnType("bit");
 
+                    b.Property<string>("LastIpAddress")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
                     b.Property<DateTimeOffset>("LastSeenAt")
                         .HasColumnType("datetimeoffset");
 
                     b.Property<DateTimeOffset?>("LoggedOutAt")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<DateTimeOffset?>("MfaVerifiedAt")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("RefreshToken")
                         .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("RefreshTokenHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("RevocationReason")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTimeOffset?>("RevokedAt")
+                        .HasColumnType("datetimeoffset");
 
                     b.Property<string>("SessionId")
                         .IsRequired()
@@ -1016,6 +1134,10 @@ namespace CompAuthApi.Data.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("RefreshTokenHash")
+                        .IsUnique()
+                        .HasFilter("[RefreshTokenHash] IS NOT NULL");
 
                     b.HasIndex(new[] { "DeviceId" }, "IX_UserSessions_DeviceId");
 

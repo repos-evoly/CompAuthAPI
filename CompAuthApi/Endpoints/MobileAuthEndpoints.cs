@@ -297,8 +297,8 @@ public sealed partial class MobileAuthEndpoints : IEndpoints
     private static Task<IResult> RefreshToken(
         CompAuthApiDbContext db,
         IConfiguration config,
-        [FromBody] RefreshTokenRequestDto request) =>
-        AuthEndpoints.RefreshToken(db, config, request);
+        HttpContext context, [FromBody] RefreshTokenRequestDto request) =>
+        AuthEndpoints.RefreshToken(db, config, request, request.DeviceSessionBinding, mobile: true, context);
 
     private static async Task<IResult> GetMobileUserIdentity(
         int authUserId,

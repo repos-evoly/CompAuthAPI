@@ -23,6 +23,14 @@ app.ConfigureExceptionHandler();
 app.ConfigureStaticFiles();
 
 app.UseCors("AllowSpecificOrigins");
+app.Use(AuditOrigin.Capture);
+app.Use(SecurityAudit.Record);
+app.Use(async (context, next) =>
+{
+    // Buffer before minimal APIs deserialize refresh and sign-in JSON.
+    if (context.Request.Headers.ContainsKey("X-CG-Relay")) context.Request.EnableBuffering();
+    await next();
+});
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();

@@ -42,15 +42,23 @@ namespace CompAuthApi.Endpoints
         {
             var auth = app.MapGroup("/api/auth");
             auth.MapPost("/register", Register);
-            auth.MapPost("/login", Login);
+            auth.MapPost("/login", Login).WithMetadata(new CompanyWebAccess.AdminLogin());
             auth.MapPost("/enable-2fa", EnableTwoFactorAuthentication);
-            auth.MapPost("/verify-2fa", VerifyTwoFactorAuthentication);
+            auth.MapPost("/verify-2fa", VerifyTwoFactorAuthentication).WithMetadata(new CompanyWebAccess.AdminLogin());
             auth.MapPost("/forgot-password", ForgotPassword);
             auth.MapPost("/customer-forgot-password", CustomerForgotPassword);
             auth.MapPost("/reset-password", ResetPassword);
-            auth.MapPost("/refresh-token", RefreshToken);
-            auth.MapPost("/verify-initial-2fa", VerifyInitialTwoFactorSetup);
-            var company = auth.MapGroup("/company").WithMetadata(new CompanyWebAccess());
+            auth.MapPost("/refresh-token", RefreshBrowserSession);
+            auth.MapPost("/verify-initial-2fa", VerifyInitialTwoFactorSetup).WithMetadata(new CompanyWebAccess.AdminLogin());
+            var company = auth.MapGroup("/company").WithMetadata(new CompanyWebAccess())
+                .AddEndpointFilter(async (invocation, next) =>
+                {
+                    if (!await BrowserProofStore.ConsumeAsync(invocation.HttpContext))
+                        return Results.Unauthorized();
+                    return await next(invocation);
+                });
+            auth.MapPost("/browser-proof/consume", async (HttpContext http) =>
+                await BrowserProofStore.ConsumeAsync(http) ? Results.NoContent() : Results.Unauthorized());
             company.MapPost("/login", Login);
             company.MapPost("/verify-2fa", VerifyTwoFactorAuthentication);
             company.MapPost("/verify-initial-2fa", VerifyInitialTwoFactorSetup);
@@ -59,6 +67,11 @@ namespace CompAuthApi.Endpoints
             auth.MapGet("/session/validate", (HttpContext context) =>
             {
                 context.Response.Headers.CacheControl = "no-store";
+                if (context.Request.Headers.ContainsKey("X-Company-Browser") && !context.User.HasClaim("client_type", "web"))
+                    return Results.Unauthorized();
+                var binding = context.Request.Headers["X-Mobile-Session"].ToString();
+                if (binding.Length > 0 && (!context.User.HasClaim("client_type", "mobile") ||
+                    !context.User.HasClaim("sessionId", binding))) return Results.Unauthorized();
                 return Results.NoContent();
             }).RequireAuthorization("requireAuthUser");
         }
@@ -97,8 +110,7 @@ namespace CompAuthApi.Endpoints
         }
 
 
-        /// <summary> Login with JWT </summary>
-        /// Ask Mr ismat about Login and 2fa logic cases like if settings table has 2fa off but user has enabled 2fa will it ask him?? if settings has 2fa on it should force all users to enable 2fa? 
+        /// <summary> Validate credentials and start Authenticator verification. </summary>
         public static async Task<IResult> Login(
             CompAuthApiDbContext db,
             IConfiguration config,
@@ -127,6 +139,8 @@ namespace CompAuthApi.Endpoints
                     u.Email == dto.Login ||
                     u.Username == dto.Login);
 
+            httpContext.Items["SecurityUser"] = user?.Id;
+            httpContext.Items["SecurityEvent"] = "LOGIN_REJECTED";
             if (user == null || !user.Active)
             {
                 return AuthError(
@@ -177,48 +191,43 @@ namespace CompAuthApi.Endpoints
                     });
             }
 
+            httpContext.Items["SecurityUser"] = user.Id;
             var requestedDeviceId = GetOrCreateDeviceId(httpContext);
             var sessionAvailabilityError = await ValidateSessionAvailability(db, user.Id, requestedDeviceId, now);
             if (sessionAvailabilityError != null)
-                return TypedResults.Ok(sessionAvailabilityError);
-
-            bool isGlobal2FAEnabled = settings?.IsTwoFactorAuthEnabled ?? false;
-
-            if (isGlobal2FAEnabled)
             {
-                ClearLockout(user.UserSecurity);
-                await db.SaveChangesAsync();
-                var passwordProof = CompanyWebAccess.AppliesTo(httpContext)
-                    ? CompanyWebAccess.IssuePasswordProof(httpContext, user, requestedDeviceId)
-                    : null;
-
-                if (!user.UserSecurity.IsTwoFactorEnabled)
-                    return TypedResults.Ok(new { RequiresTwoFactorEnable = true, DeviceId = requestedDeviceId,
-                        SetupToken = await new AuthenticatorRecoveryService(db).IssueSetupAsync(user.Id), PasswordProof = passwordProof });
-
-                var browserKey = httpContext.Request.Headers[WebAuthenticatorReenrollmentEndpoints.BrowserKeyHeader].ToString();
-                var recoveryProof = protection is not null && WebAuthenticatorReenrollmentEndpoints.IsBrowserKey(browserKey)
-                    ? WebAuthenticatorReenrollmentEndpoints.IssueProof(protection, user.Id, dto.Login, requestedDeviceId, browserKey)
-                    : null;
-                if (recoveryProof is not null) httpContext.Response.Headers.CacheControl = "no-store";
-                return TypedResults.Ok(new
-                {
-                    RequiresTwoFactor = true, DeviceId = requestedDeviceId, RecoveryUserId = user.Id,
-                    WebRecoveryProof = recoveryProof, PasswordProof = passwordProof
-                });
+                httpContext.Items["SecurityEvent"] = "CONCURRENT_SESSION_DENIED";
+                return TypedResults.Ok(sessionAvailabilityError);
             }
 
-            var geoFenceEvaluation = await EvaluateGeoFenceAsync(db, geoFenceService, user, httpContext, now);
-            if (geoFenceEvaluation.Error != null)
-                return TypedResults.Ok(geoFenceEvaluation.Error);
+            // A global flag must never turn a password into a full banking session.
+            ClearLockout(user.UserSecurity);
+            await db.SaveChangesAsync();
+            httpContext.Items["SecurityEvent"] = "PASSWORD_VERIFIED";
+            var passwordProof = CompanyWebAccess.NeedsProof(httpContext)
+                ? CompanyWebAccess.IssuePasswordProof(httpContext, user, requestedDeviceId)
+                : null;
 
-            if (IsCompanySignIn(httpContext))
-                return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId);
+            // Let the web server check compatibility before submitting the second factor.
+            if (CompanyWebAccess.BrowserKey(httpContext) is { } verifiedKey)
+                httpContext.Response.Headers["X-CG-Browser-Key"] = verifiedKey;
 
-            var loginResponse = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId, now);
-            return TypedResults.Ok(loginResponse);
+            if (!user.UserSecurity.IsTwoFactorEnabled)
+                return TypedResults.Ok(new { RequiresTwoFactorEnable = true, DeviceId = requestedDeviceId,
+                    SetupToken = await new AuthenticatorRecoveryService(db).IssueSetupAsync(user.Id), PasswordProof = passwordProof });
+
+            var browserKey = httpContext.Request.Headers[WebAuthenticatorReenrollmentEndpoints.BrowserKeyHeader].ToString();
+            var recoveryProof = protection is not null && WebAuthenticatorReenrollmentEndpoints.IsBrowserKey(browserKey)
+                ? WebAuthenticatorReenrollmentEndpoints.IssueProof(protection, user.Id, dto.Login, requestedDeviceId, browserKey)
+                : null;
+            if (recoveryProof is not null) httpContext.Response.Headers.CacheControl = "no-store";
+            return TypedResults.Ok(new
+            {
+                RequiresTwoFactor = true, DeviceId = requestedDeviceId, RecoveryUserId = user.Id,
+                WebRecoveryProof = recoveryProof, PasswordProof = passwordProof
+            });
         }
-      
+
       /// <summary> Enable Google Authenticator 2FA </summary>
         /// <summary> Enable Google Authenticator 2FA and save QR code </summary>
         public static async Task<IResult> EnableTwoFactorAuthentication(
@@ -257,10 +266,12 @@ namespace CompAuthApi.Endpoints
                 u.Email == dto.Login
             || u.Username == dto.Login);
 
-            if (user == null || user.UserSecurity == null)
+            if (user?.Active != true || user.UserSecurity == null)
                 return TypedResults.BadRequest("User not found or 2FA not enabled.");
 
+            httpContext.Items["SecurityUser"] = user.Id;
             var requestedDeviceId = GetOrCreateDeviceId(httpContext);
+            httpContext.Items["SecurityEvent"] = "MFA_REJECTED";
             if (!CompanyWebAccess.HasPasswordProof(httpContext, user, requestedDeviceId))
                 return CompanyPasswordProofError();
 
@@ -275,35 +286,19 @@ namespace CompAuthApi.Endpoints
             var now = DateTimeOffset.UtcNow;
             var sessionAvailabilityError = await ValidateSessionAvailability(db, user.Id, requestedDeviceId, now);
             if (sessionAvailabilityError != null)
+            {
+                httpContext.Items["SecurityEvent"] = "CONCURRENT_SESSION_DENIED";
                 return TypedResults.Ok(sessionAvailabilityError);
+            }
 
             var geoFenceEvaluation = await EvaluateGeoFenceAsync(db, geoFenceService, user, httpContext, now);
             if (geoFenceEvaluation.Error != null)
                 return TypedResults.Ok(geoFenceEvaluation.Error);
 
-            if (IsCompanySignIn(httpContext))
-                return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
-                    requestedDeviceId, user.UserSecurity.TwoFactorSecretKey, enroll: true);
-
-            // ✅ Enable 2FA for the user only after login policy checks pass.
-            user.UserSecurity.IsTwoFactorEnabled = true;
-
-            var response = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId, now);
-            return TypedResults.Ok(new
-            {
-                Message = "2FA setup successfully verified and enabled.",
-                response.AccessToken,
-                response.RefreshToken,
-                response.KycToken,
-                response.SessionId,
-                response.DeviceId,
-                response.SessionExpiresAt,
-                response.HeartbeatIntervalMinutes,
-                response.DebugClientIp
-            });
+            return await FinishSignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
+                requestedDeviceId, user.UserSecurity.TwoFactorSecretKey, enroll: true);
         }
 
-        /// <summary> Verify Google Authenticator 2FA </summary>
         public static async Task<IResult> VerifyTwoFactorAuthentication(
             CompAuthApiDbContext db,
             IConfiguration config,
@@ -318,10 +313,12 @@ namespace CompAuthApi.Endpoints
                     u.Email == dto.Login
                 || u.Username == dto.Login);
 
-            if (user == null || user.UserSecurity?.IsTwoFactorEnabled != true)
+            if (user?.Active != true || user.UserSecurity?.IsTwoFactorEnabled != true)
                 return TypedResults.BadRequest("2FA is not enabled for this user.");
 
+            httpContext.Items["SecurityUser"] = user.Id;
             var requestedDeviceId = GetOrCreateDeviceId(httpContext);
+            httpContext.Items["SecurityEvent"] = "MFA_REJECTED";
             if (!CompanyWebAccess.HasPasswordProof(httpContext, user, requestedDeviceId))
                 return CompanyPasswordProofError();
 
@@ -337,61 +334,34 @@ namespace CompAuthApi.Endpoints
             var now = DateTimeOffset.UtcNow;
             var sessionAvailabilityError = await ValidateSessionAvailability(db, user.Id, requestedDeviceId, now);
             if (sessionAvailabilityError != null)
+            {
+                httpContext.Items["SecurityEvent"] = "CONCURRENT_SESSION_DENIED";
                 return TypedResults.Ok(sessionAvailabilityError);
+            }
 
             var geoFenceEvaluation = await EvaluateGeoFenceAsync(db, geoFenceService, user, httpContext, now);
             if (geoFenceEvaluation.Error != null)
                 return TypedResults.Ok(geoFenceEvaluation.Error);
 
-            if (IsCompanySignIn(httpContext))
-                return await FinishCompanySignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
-                    requestedDeviceId, verifiedSecret);
-
-            var response = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation, httpContext, user, requestedDeviceId, now);
-
-            // Re-enrollment can finish while a login using the old authenticator is in flight.
-            var currentSecret = await db.UserSecurities.Where(security => security.UserId == user.Id)
-                .Select(security => security.TwoFactorSecretKey).SingleOrDefaultAsync();
-            if (!string.Equals(currentSecret, verifiedSecret, StringComparison.Ordinal))
-            {
-                var session = await db.UserSessions.SingleAsync(item => item.SessionId == response.SessionId);
-                session.IsActive = false;
-                session.RefreshToken = null;
-                session.LoggedOutAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync();
-                return TypedResults.BadRequest("Your authenticator changed. Please sign in again.");
-            }
-
-            return TypedResults.Ok(new
-            {
-                Message = "2FA verification successful.",
-                response.AccessToken,
-                response.RefreshToken,
-                response.KycToken,
-                response.SessionId,
-                response.DeviceId,
-                response.SessionExpiresAt,
-                response.HeartbeatIntervalMinutes,
-                response.DebugClientIp
-            });
+            return await FinishSignInAsync(db, config, geoFenceService, geoFenceEvaluation, httpContext, user,
+                requestedDeviceId, verifiedSecret);
         }
-
 
         private static IResult CompanyPasswordProofError() => TypedResults.Json(BuildAuthError(
             401, "AUTH_COMPANY_PROOF_REQUIRED", "Sign in again to verify your authenticator.",
             "سجّل الدخول مرة أخرى للتحقق من تطبيق المصادقة.", null), statusCode: 401);
 
-        private static bool IsCompanySignIn(HttpContext context) =>
-            CompanyWebAccess.AppliesTo(context) || MobileAuthEndpoints.IsCompanySignIn(context);
-
-        private static async Task<IResult> FinishCompanySignInAsync(
+        private static async Task<IResult> FinishSignInAsync(
             CompAuthApiDbContext db, IConfiguration config, IGeoFenceService geoFenceService,
             GeoFenceEvaluationDto geoFenceEvaluation, HttpContext context, User user, string deviceId,
             string? verifiedSecret = null, bool enroll = false)
         {
             var mobile = MobileAuthEndpoints.IsCompanySignIn(context);
+            var admin = context.GetEndpoint()?.Metadata.GetMetadata<CompanyWebAccess.AdminLogin>() != null;
+            if (!mobile && !CompanyWebAccess.NeedsProof(context)) return CompanyPasswordProofError();
             var decision = await CompanyWebAccess.ReadAsync(context, config, user);
-            if (decision is null || (decision.Status == "approved" && decision.Profile is null))
+            if (admin && decision is { Status: not "approved" }) return Results.StatusCode(403);
+            if (decision is null || (!admin && decision.Status == "approved" && decision.Profile is null))
                 return TypedResults.Json(BuildAuthError(503, "AUTH_COMPANY_STATUS_UNAVAILABLE",
                     "We could not check your company status. Please try signing in again.",
                     "تعذر التحقق من حالة الشركة. يرجى محاولة تسجيل الدخول مرة أخرى.", null), statusCode: 503);
@@ -421,18 +391,19 @@ namespace CompAuthApi.Endpoints
                 {
                     await db.SaveChangesAsync(context.RequestAborted);
                     await transaction.CommitAsync(context.RequestAborted);
+                    context.Items["SecurityEvent"] = "COMPANY_ACCESS_RESTRICTED";
                     if (mobile) return TypedResults.Ok(new { companyBlock = new { decision.Status, decision.Message } });
                     return TypedResults.Ok(new
                     {
                         CompanyAccess = decision, DeviceId = deviceId,
-                        CompletionToken = CompanyWebAccess.IssueCompletionToken(config, user, decision)
+                        CompletionToken = CompanyWebAccess.IssueCompletionToken(config, user, decision, CompanyWebAccess.BrowserKey(context))
                     });
                 }
 
                 var session = await CreateSessionAndTokenResponse(db, config, geoFenceService, geoFenceEvaluation,
                     context, current, deviceId, now);
                 await transaction.CommitAsync(context.RequestAborted);
-                if (mobile) return TypedResults.Ok(session);
+                if (mobile || admin) return TypedResults.Ok(session);
                 return TypedResults.Ok(session with { CompanyAccess = decision });
             });
         }
@@ -456,6 +427,7 @@ namespace CompAuthApi.Endpoints
 
             var ended = await EndSessionAsync(db, userId, sessionId!);
             if (!ended) return Results.NotFound();
+            httpContext.Items["SecurityEvent"] = "LOGOUT_CONFIRMED";
             var cookies = new CookieOptions { Path = "/", Secure = true, SameSite = SameSiteMode.None };
             foreach (var name in new[] { "accessToken", "refreshToken", "kycToken", SessionCookieName })
                 httpContext.Response.Cookies.Delete(name, cookies);
@@ -486,6 +458,9 @@ namespace CompAuthApi.Endpoints
                 await ownedSession.ExecuteUpdateAsync(s => s
                     .SetProperty(row => row.IsActive, false)
                     .SetProperty(row => row.LoggedOutAt, session.LoggedOutAt ?? now)
+                    .SetProperty(row => row.RevokedAt, now)
+                    .SetProperty(row => row.RevocationReason, "logout")
+                    .SetProperty(row => row.RefreshTokenHash, (string?)null)
                     .SetProperty(row => row.RefreshToken, (string?)null));
                 await db.UserSecurities.Where(u => u.UserId == userId && u.RefreshToken == session.RefreshToken)
                     .ExecuteUpdateAsync(s => s.SetProperty(u => u.LastLogout, now)
@@ -527,6 +502,9 @@ namespace CompAuthApi.Endpoints
             }
 
             session.LastSeenAt = now;
+            var address = GetClientIp(httpContext);
+            if (session.LastIpAddress != address) httpContext.Items["SecurityEvent"] = "SESSION_ADDRESS_CHANGED";
+            session.LastIpAddress = address;
             await db.SaveChangesAsync();
 
             return TypedResults.Ok(new
@@ -557,7 +535,12 @@ namespace CompAuthApi.Endpoints
                 UserId = user.Id,
                 SessionId = Guid.NewGuid().ToString("N"),
                 DeviceId = deviceId,
-                RefreshToken = refreshToken,
+                BrowserKeyHash = CompanyWebAccess.BrowserKey(httpContext),
+                RefreshTokenHash = AccessKeys.Digest(refreshToken),
+                MfaVerifiedAt = now,
+                ClientType = MobileAuthEndpoints.IsCompanySignIn(httpContext) ? "mobile" :
+                    CompanyWebAccess.AppliesTo(httpContext) ? "web" : "admin",
+                LastIpAddress = GetClientIp(httpContext),
                 IpAddress = GetClientIp(httpContext),
                 UserAgent = TrimToLength(httpContext.Request.Headers.UserAgent.ToString(), 512),
                 LastSeenAt = now,
@@ -567,18 +550,28 @@ namespace CompAuthApi.Endpoints
                 UpdatedAt = now
             };
 
+            if (!await db.UserSessions.AnyAsync(s => s.DeviceId == deviceId && s.UserId == user.Id))
+                db.SecurityAuditEvents.Add(new SecurityAuditEvent {
+                    UserId = user.Id, EventType = "NEW_DEVICE", SessionCorrelationId = AccessKeys.Digest(session.SessionId),
+                    CorrelationId = httpContext.Items["AuditTrace"] as string
+                });
             db.UserSessions.Add(session);
             await geoFenceService.RecordLoginEventAsync(user, geoFenceEvaluation, now, true, session.SessionId);
 
             ClearLockout(user.UserSecurity);
             user.UserSecurity.LastLogin = now;
-            user.UserSecurity.RefreshToken = refreshToken;
-            user.UserSecurity.RefreshTokenExpiry = now.AddDays(7);
-
-            var accessToken = GenerateJwtTokenForCompAuthApi(user, config, session.SessionId);
-            var kycToken = GenerateJwtTokenForKycApi(user, config);
-
+            user.UserSecurity.RefreshToken = null;
+            user.UserSecurity.RefreshTokenExpiry = null;
+            httpContext.Items["SecurityUser"] = user.Id;
+            httpContext.Items["SecurityEvent"] = "SESSION_CREATED";
+            httpContext.Items["SecuritySession"] = AccessKeys.Digest(session.SessionId);
+            db.SecurityAuditEvents.Add(new SecurityAuditEvent {
+                EventType = "MFA_VERIFIED", UserId = user.Id, SessionCorrelationId = AccessKeys.Digest(session.SessionId),
+                CorrelationId = httpContext.Items["AuditTrace"] as string ?? httpContext.TraceIdentifier
+            });
             await db.SaveChangesAsync();
+            var accessToken = GenerateJwtTokenForCompAuthApi(user, config, session, db);
+            const string kycToken = "";
 
             return new SessionTokenResponse(
                 accessToken,
@@ -640,8 +633,6 @@ namespace CompAuthApi.Endpoints
                     "يوجد مستخدم آخر مسجل الدخول على هذا المتصفح. يرجى تسجيل الخروج أولا.",
                     new
                     {
-                        activeUserId = activeDeviceSession.UserId,
-                        activeSessionId = activeDeviceSession.SessionId,
                         lastSeenAt = activeDeviceSession.LastSeenAt,
                         sessionExpiresAt = activeDeviceSession.ExpiresAt
                     });
@@ -665,8 +656,6 @@ namespace CompAuthApi.Endpoints
                     "هذا المستخدم لديه جلسة دخول نشطة بالفعل. يرجى تسجيل الخروج من الجلسة النشطة أو الانتظار حتى تنتهي.",
                     new
                     {
-                        activeSessionId = activeUserSession.SessionId,
-                        activeDeviceId = activeUserSession.DeviceId,
                         lastSeenAt = activeUserSession.LastSeenAt,
                         sessionExpiresAt = activeUserSession.ExpiresAt,
                         idleTimeoutMinutes = IdleSessionMinutes
@@ -689,6 +678,9 @@ namespace CompAuthApi.Endpoints
             foreach (var session in expiredSessions)
             {
                 session.IsActive = false;
+                session.RefreshTokenHash = null;
+                session.RevokedAt = now;
+                session.RevocationReason = "expired";
             }
 
             if (expiredSessions.Count > 0)
@@ -705,7 +697,9 @@ namespace CompAuthApi.Endpoints
 
         private static string GetOrCreateDeviceId(HttpContext httpContext)
         {
-            var rawDeviceId = httpContext.Request.Cookies[DeviceCookieName];
+            var rawDeviceId = httpContext.GetEndpoint()?.Metadata.GetMetadata<CompanyWebAccess.AdminLogin>() is not null
+                ? httpContext.Request.Headers["X-Auth-Device"].ToString()
+                : httpContext.Request.Cookies[DeviceCookieName];
             return IsSafeToken(rawDeviceId) ? rawDeviceId! : Guid.NewGuid().ToString("N");
         }
 
@@ -714,8 +708,7 @@ namespace CompAuthApi.Endpoints
             var sessionClaim = httpContext.User.FindFirst(SessionIdClaimType)?.Value;
             if (IsSafeToken(sessionClaim)) return sessionClaim;
 
-            var cookieSession = httpContext.Request.Cookies[SessionCookieName];
-            return IsSafeToken(cookieSession) ? cookieSession : null;
+            return null;
         }
 
         internal static bool IsSafeToken(string? value)
@@ -727,12 +720,8 @@ namespace CompAuthApi.Endpoints
 
         private static string? GetClientIp(HttpContext httpContext)
         {
-            var forwardedFor = httpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault();
-            var ip = !string.IsNullOrWhiteSpace(forwardedFor)
-                ? forwardedFor.Split(',').FirstOrDefault()?.Trim()
-                : httpContext.Connection.RemoteIpAddress?.ToString();
-
-            return TrimToLength(ip, 64);
+            return httpContext.Items["VerifiedClientIp"] as string ??
+                httpContext.Connection.RemoteIpAddress?.ToString();
         }
 
         private static string? TrimToLength(string? value, int maxLength)
@@ -813,78 +802,76 @@ namespace CompAuthApi.Endpoints
             };
         }
 
-        private static string GenerateJwtTokenForCompAuthApi(User user, IConfiguration config, string sessionId)
+        private static string GenerateJwtTokenForCompAuthApi(User user, IConfiguration config, UserSession session, CompAuthApiDbContext db)
         {
-            var jwtSection = config.GetSection("Jwt");
-            var keyString = jwtSection["Key"] ?? throw new InvalidOperationException("JWT Key is missing in configuration.");
-            var key = Encoding.UTF8.GetBytes(keyString);
-            var tokenHandler = new JwtSecurityTokenHandler();
-
-            var claims = new[]
+            var now = DateTime.UtcNow;
+            var login = db.ChangeTracker.Entries<UserLoginEvent>()
+                .FirstOrDefault(e => e.Entity.SessionId == session.SessionId)?.Entity.Id;
+            var claims = new List<Claim>
             {
-                new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
-                new Claim(ClaimTypes.Email, user.Email),
-                new Claim(ClaimTypes.Role, user.Role?.TitleLT ?? "Unassigned"),
-                new Claim(ClaimTypes.GroupSid, user.BranchId ?? ""),
-                new Claim(ClaimTypes.Sid, user.Id.ToString()),
-                new Claim(SessionIdClaimType, sessionId)
+                new(ClaimTypes.NameIdentifier, user.Id.ToString()),
+                new("sub", user.Id.ToString()),
+                new(ClaimTypes.Email, user.Email),
+                new(ClaimTypes.Role, user.Role?.TitleLT ?? "Unassigned"),
+                new(ClaimTypes.GroupSid, user.BranchId ?? ""),
+                new(SessionIdClaimType, session.SessionId),
+                new("sid", session.SessionId),
+                new("device_ref", AccessKeys.Digest(session.DeviceId)),
+                new("client_type", session.ClientType!),
+                new("mfa", "totp"), new("amr", "otp"), new("token_use","access"),
+                new("auth_time", session.MfaVerifiedAt!.Value.ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+                new("jti", Guid.NewGuid().ToString("N"))
             };
-
-            var tokenDescriptor = new SecurityTokenDescriptor
+            if (session.BrowserKeyHash != null) claims.Add(new Claim("browser_key", session.BrowserKeyHash));
+            if (login.HasValue) claims.Add(new Claim("login_event", login.Value.ToString()));
+            var expires = now.AddMinutes(Math.Clamp(config.GetValue("AuthenticationSecurity:AccessTokenLifetimeMinutes", 5), 1, 5));
+            var handler = new JwtSecurityTokenHandler();
+            return handler.WriteToken(handler.CreateToken(new SecurityTokenDescriptor
             {
-                Subject = new ClaimsIdentity(claims),
-                Expires = DateTime.Now.AddMinutes(180),
-                Issuer = jwtSection["Issuer"],
-                Audience = jwtSection["Audience"],
-                SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
-            };
-
-            var token = tokenHandler.CreateToken(tokenDescriptor);
-            return tokenHandler.WriteToken(token);
+                TokenType = "at+jwt", Subject = new ClaimsIdentity(claims), IssuedAt = now, NotBefore = now,
+                Expires = expires < session.ExpiresAt.UtcDateTime ? expires : session.ExpiresAt.UtcDateTime,
+                Issuer = config["Jwt:Issuer"], Audience = config["Jwt:Audience"],
+                SigningCredentials = AccessKeys.Signer(config)
+            }));
         }
 
-        private static string GenerateJwtTokenForKycApi(User user, IConfiguration config)
+        private static async Task<IResult> RefreshBrowserSession(CompAuthApiDbContext db, IConfiguration config,
+            HttpContext context, [FromBody] RefreshTokenRequestDto dto)
         {
-            var jwtSection = config.GetSection("Jwt");
-            var keyString = jwtSection["Key"] ?? throw new InvalidOperationException("JWT Key is missing in configuration.");
-            var key = Encoding.UTF8.GetBytes(keyString);
-            var tokenHandler = new JwtSecurityTokenHandler();
-
-            // KYC-specific claims (matching the structure you need)
-            var claims = new[]
-                {
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier", "ismat.ayash@gmail.com"),
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress", "ismat.ayash@gmail.com"),
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name", "arabic´"),  // FullNameAR
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname", "Ismat Ayash Staging"),  // FullNameLT
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/uri", ""),
-                    new Claim("http://schemas.microsoft.com/ws/2008/06/identity/claims/role", "SuperAdmin"),
-                    new Claim("http://schemas.microsoft.com/ws/2008/06/identity/claims/groupsid", "0011"),
-                    new Claim("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/sid", "4"),
-                    new Claim("nbf", "1742372867"),  // Example NBF timestamp (Unix time)
-                    new Claim("exp", "1742977667"),  // Example EXP timestamp (Unix time)
-                    new Claim("iss", "http://localhost:5000/"),
-                    new Claim("aud", "http://localhost:5000/")
-                };
-
-
-            var tokenDescriptor = new SecurityTokenDescriptor
+            // An expired access token can only prove the matching session during refresh.
+            // Normal authorization always validates expiry. Never take the binding from browser JSON.
+            var header = context.Request.Headers.Authorization.ToString();
+            if (!header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                return Results.Unauthorized();
+            try
             {
-                Subject = new ClaimsIdentity(claims),
-                Expires = DateTime.Now.AddHours(1),
-                Issuer = jwtSection["Issuer"],
-                Audience = jwtSection["Audience"],
-                SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
-            };
-
-            var token = tokenHandler.CreateToken(tokenDescriptor);
-            return tokenHandler.WriteToken(token);
+                var principal = new JwtSecurityTokenHandler().ValidateToken(header[7..], new TokenValidationParameters {
+                    ValidIssuer = config["Jwt:Issuer"], ValidAudience = config["Jwt:Audience"],
+                    ValidTypes = new[] { "at+jwt" }, ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 },
+                    IssuerSigningKey = AccessKeys.Signer(config).Key, ValidateIssuerSigningKey = true,
+                    ValidateLifetime = false
+                }, out _);
+                var sid = principal.FindFirst("sessionId")?.Value;
+                if (!Guid.TryParseExact(sid, "N", out _) || principal.FindFirst("client_type")?.Value is not ("admin" or "web"))
+                    return Results.Unauthorized();
+                if (principal.HasClaim("client_type", "web"))
+                {
+                    var key = principal.FindFirst("browser_key")?.Value;
+                    if (string.IsNullOrEmpty(key) || !await BrowserProofStore.ConsumeAsync(context, key, refresh: true))
+                        return Results.Unauthorized();
+                }
+                return await RefreshToken(db, config, dto, sid, mobile: false, context);
+            }
+            catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
+            {
+                return Results.Unauthorized();
+            }
         }
 
         public static async Task<IResult> RefreshToken(
             CompAuthApiDbContext db,
             IConfiguration config,
-            [FromBody] RefreshTokenRequestDto dto)
+            [FromBody] RefreshTokenRequestDto dto, string? binding = null, bool mobile = false, HttpContext? audit = null)
         {
             if (dto is null || string.IsNullOrWhiteSpace(dto.RefreshToken))
                 return TypedResults.BadRequest("Refresh token is missing.");
@@ -893,22 +880,62 @@ namespace CompAuthApi.Endpoints
             {
                 await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
                 var now = DateTimeOffset.UtcNow;
+                var hash = AccessKeys.Digest(dto.RefreshToken);
                 var session = await db.UserSessions.AsNoTracking()
                     .Include(s => s.User).ThenInclude(u => u!.Role)
                     .Include(s => s.User).ThenInclude(u => u!.UserSecurity)
-                    .FirstOrDefaultAsync(s => s.RefreshToken == dto.RefreshToken && s.IsActive && s.ExpiresAt > now);
-
-                if (session?.User?.UserSecurity == null || !IsSessionActive(session, now))
+                    .SingleOrDefaultAsync(s => s.RefreshTokenHash == hash);
+                if (session == null)
+                {
+                    var used = await db.ConsumedRefreshTokens.AsNoTracking().SingleOrDefaultAsync(x => x.Hash == hash);
+                    if (used != null && used.ExpiresAt > now)
+                    {
+                        if (audit != null)
+                            audit.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("SecurityAudit")
+                                .LogWarning("Refresh credential reuse detected for session row {RowId}", used.SessionRowId);
+                        var previous = await db.UserSessions.AsNoTracking().SingleAsync(x => x.Id == used.SessionRowId);
+                        await db.UserSessions.Where(x => x.Id == used.SessionRowId && x.IsActive)
+                            .ExecuteUpdateAsync(update => update.SetProperty(x => x.IsActive, false)
+                                .SetProperty(x => x.RefreshTokenHash, (string?)null)
+                                .SetProperty(x => x.RevokedAt, now)
+                                .SetProperty(x => x.RevocationReason, "refresh_reuse"));
+                        db.SecurityAuditEvents.Add(new SecurityAuditEvent {
+                            UserId = previous.UserId, EventType = "TOKEN_REUSE_DETECTED", CorrelationId = audit?.Items["AuditTrace"] as string,
+                            SessionCorrelationId = AccessKeys.Digest(previous.SessionId)
+                        });
+                        await db.SaveChangesAsync();
+                        await transaction.CommitAsync();
+                    }
+                    return TypedResults.Unauthorized();
+                }
+                if (session.SessionId != binding || (session.ClientType == "mobile") != mobile)
+                    return TypedResults.Unauthorized();
+                if (audit != null)
+                {
+                    audit.Items["SecurityUser"] = session.UserId;
+                    audit.Items["SecuritySession"] = AccessKeys.Digest(session.SessionId);
+                }
+                if (session.User?.Active != true || session.User.UserSecurity?.IsTwoFactorEnabled != true ||
+                    session.MfaVerifiedAt == null || session.RevokedAt != null || !IsSessionActive(session, now))
                     return TypedResults.Unauthorized();
 
-                var accessToken = GenerateJwtTokenForCompAuthApi(session.User, config, session.SessionId);
                 var refreshToken = GenerateRefreshToken();
-                await db.UserSessions.Where(s => s.Id == session.Id).ExecuteUpdateAsync(s => s
-                    .SetProperty(row => row.RefreshToken, refreshToken)
-                    .SetProperty(row => row.LastSeenAt, now));
-                await db.UserSecurities.Where(u => u.UserId == session.UserId).ExecuteUpdateAsync(s => s
-                    .SetProperty(row => row.RefreshToken, refreshToken)
-                    .SetProperty(row => row.RefreshTokenExpiry, now.AddDays(7)));
+                var replacement = AccessKeys.Digest(refreshToken);
+                // Rotation never counts as human activity.
+                var changed = await db.UserSessions.Where(x => x.Id == session.Id && x.IsActive && x.RefreshTokenHash == hash)
+                    .ExecuteUpdateAsync(update => update.SetProperty(x => x.RefreshTokenHash, replacement));
+                if (changed != 1) return TypedResults.Unauthorized();
+                db.ConsumedRefreshTokens.Add(new ConsumedRefreshToken {
+                    Hash = hash, SessionRowId = session.Id, ExpiresAt = session.ExpiresAt
+                });
+                db.SecurityAuditEvents.Add(new SecurityAuditEvent {
+                    UserId = session.UserId, EventType = "TOKEN_REFRESHED", CorrelationId = audit?.Items["AuditTrace"] as string,
+                    SessionCorrelationId = AccessKeys.Digest(session.SessionId)
+                });
+                await db.UserLoginEvents.Where(x => x.SessionId == session.SessionId && x.UserId == session.UserId && x.IsSuccessful)
+                    .LoadAsync();
+                var accessToken = GenerateJwtTokenForCompAuthApi(session.User, config, session, db);
+                await db.SaveChangesAsync();
                 await transaction.CommitAsync();
 
                 return TypedResults.Ok(new

@@ -52,6 +52,7 @@ namespace CompAuthApi.Core.Startup
         // After downstream writes
         memStream.Position = 0;
         var status = context.Response.StatusCode;
+        context.Items["AuditStatus"] = status;
 
         if (status >= 400)
         {

@@ -37,10 +37,12 @@ namespace CompAuthApi.Core.Startup
     {
       var issuer = builder.Configuration["Jwt:Issuer"] ?? throw new ArgumentNullException("Jwt:Issuer is missing in configuration.");
       var audience = builder.Configuration["Jwt:Audience"] ?? throw new ArgumentNullException("Jwt:Audience is missing in configuration.");
-      var jwtKey = builder.Configuration["Jwt:Key"] ?? throw new ArgumentNullException("Jwt:Key is missing in configuration.");
+      var jwtKey = builder.Configuration["Jwt:PrivateKeyPem"] ?? throw new ArgumentNullException("Jwt:PrivateKeyPem is missing in configuration.");
 
       builder.Services.RegisterCors();
       builder.Services.RegisterSwagger();
+      _ = AccessKeys.Signer(builder.Configuration);
+      AccessKeys.Signer(builder.Configuration);
       builder.Services.RegisterAuths(issuer, audience, jwtKey);
       builder.Services.RegisterMobileServiceAuthentication(builder.Configuration);
       builder.Services.RegisterMobileAuthRateLimits();
@@ -140,10 +142,6 @@ namespace CompAuthApi.Core.Startup
     public static IServiceCollection RegisterAuths(this IServiceCollection auth, string issuer, string audience, string jwtKey)
     {
       auth.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-      .AddCookie(options =>
-      {
-        options.Cookie.Name = "AuthToken";
-      })
       .AddJwtBearer(options =>
             {
               options.RequireHttpsMetadata = false;
@@ -152,85 +150,80 @@ namespace CompAuthApi.Core.Startup
               {
                 ValidateActor = true,
                 ValidateAudience = true,
-                ValidateLifetime = false,
+                ValidateLifetime = true,
+                ValidateIssuer = true,
+                ClockSkew = TimeSpan.Zero,
+                ValidAlgorithms = new[] { SecurityAlgorithms.RsaSha256 },
+                ValidTypes = new[] { "at+jwt" },
                 ValidateIssuerSigningKey = true,
                 ValidIssuer = issuer,
                 ValidAudience = audience,
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey))
+                IssuerSigningKey = AccessKeys.Read(jwtKey)
               };
               options.Events = new JwtBearerEvents
               {
                 OnMessageReceived = context =>
                 {
-                  if (context.Request.Cookies.ContainsKey("AuthToken"))
-                  {
-                    context.Token = context.Request.Cookies["AuthToken"];
-                  }
+                  // The refresh endpoint verifies even expired tokens and consumes its own proof.
+                  if (context.Request.Path.StartsWithSegments("/api/auth/refresh-token"))
+                    context.NoResult();
                   return Task.CompletedTask;
                 },
                 OnTokenValidated = async context =>
                 {
-                  const string sessionIdClaimType = "sessionId";
-                  const int idleSessionMinutes = 5;
-
-                  var sessionId = context.Principal?.FindFirst(sessionIdClaimType)?.Value;
-                  if (string.IsNullOrWhiteSpace(sessionId))
+                  var http = context.HttpContext;
+                  var principal = context.Principal!;
+                  var id = principal.FindFirst("sessionId")?.Value;
+                  if (!Guid.TryParseExact(id, "N", out _) ||
+                      !int.TryParse(principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var userId) ||
+                      !Guid.TryParseExact(principal.FindFirst("jti")?.Value, "N", out _) ||
+                      !principal.HasClaim("token_use","access") || !principal.HasClaim("mfa","totp"))
                   {
-                    context.Fail("Authentication session is missing.");
+                    context.Fail("Missing authentication evidence.");
                     return;
                   }
-                  if (context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<SessionLogout>() is not null)
-                    return;
-
-                  var db = context.HttpContext.RequestServices.GetRequiredService<CompAuthApiDbContext>();
+                  var db = http.RequestServices.GetRequiredService<CompAuthApiDbContext>();
                   var now = DateTimeOffset.UtcNow;
-                  var cutoff = now.AddMinutes(-idleSessionMinutes);
-
-                  var session = await db.UserSessions.FirstOrDefaultAsync(s => s.SessionId == sessionId);
-                  if (session == null ||
-                      !session.IsActive ||
-                      session.LoggedOutAt != null ||
-                      session.ExpiresAt <= now ||
-                      session.LastSeenAt <= cutoff)
+                  var session = await db.UserSessions.AsNoTracking().Include(s => s.User).ThenInclude(u => u!.Role)
+                      .Include(s => s.User).ThenInclude(u => u!.UserSecurity)
+                      .SingleOrDefaultAsync(s => s.SessionId == id && s.UserId == userId, http.RequestAborted);
+                  http.Items["SecurityUser"] = userId;
+                  http.Items["SecuritySession"] = AccessKeys.Digest(id!);
+                  if (session?.ClientType == "web" &&
+                      (string.IsNullOrEmpty(session.BrowserKeyHash) || !principal.HasClaim("browser_key", session.BrowserKeyHash) ||
+                       !await BrowserProofStore.ConsumeAsync(http, session.BrowserKeyHash)))
                   {
-                    if (session != null && session.IsActive)
-                    {
-                      session.IsActive = false;
-                      await db.SaveChangesAsync();
-                    }
-
+                    context.Fail("Browser proof required.");
+                    return;
+                  }
+                  var logout = http.GetEndpoint()?.Metadata.GetMetadata<SessionLogout>() is not null;
+                  if (session?.MfaVerifiedAt is null || session.User?.Active != true ||
+                      !principal.HasClaim("device_ref", AccessKeys.Digest(session.DeviceId)) ||
+                      session.ClientType != principal.FindFirst("client_type")?.Value ||
+                      !principal.HasClaim("auth_time",session.MfaVerifiedAt.Value.ToUnixTimeSeconds().ToString()) ||
+                      !principal.HasClaim(System.Security.Claims.ClaimTypes.Role,session.User.Role?.TitleLT ?? "Unassigned") ||
+                      !logout && (session.User.UserSecurity?.IsTwoFactorEnabled != true || !session.IsActive || session.LoggedOutAt != null || session.RevokedAt != null ||
+                      session.ExpiresAt <= now || session.LastSeenAt <= now.AddMinutes(-5)))
+                  {
+                    http.Items["SecurityEvent"] = "SESSION_REJECTED";
                     context.Fail("Authentication session is expired or inactive.");
+                    return;
                   }
                 },
-                // The below should be uncommented in case the above "ValidateLifetime = true"
-                // OnAuthenticationFailed = context =>
-                // {
-                //   if (context.Exception is SecurityTokenExpiredException)
-                //   {
-                //     // Handle token expiration
-                //     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                //     context.Response.ContentType = "application/json";
-                //     context.Response.WriteAsync(JsonSerializer.Serialize(new Error
-                //     {
-                //       StatusCode = StatusCodes.Status401Unauthorized,
-                //       Message = "Expired token. Please logout and then login."
-                //     })).Wait(); // Use .Wait() to write the response immediately
-                //     return Task.CompletedTask;
-                //   }
-                //   return Task.CompletedTask;
-                // }
               };
             });
       // Define the set or roles in policies
       auth.AddAuthorization(a =>
       {
+        a.AddPolicy("AdminSession", p => p.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
+            .RequireAuthenticatedUser().RequireClaim("client_type", "admin"));
         a.AddPolicy("requireAuthUser", b => b
               .AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
               .RequireAuthenticatedUser());
-        a.AddPolicy("AdmMak", b => b.RequireRole("SuperAdmin", "Admin", "Maker"));
-        a.AddPolicy("AdmChk", b => b.RequireRole("SuperAdmin", "Admin", "Checker", "GeneralChecker"));
-        a.AddPolicy("AdmMakChk", b => b.RequireRole("SuperAdmin", "Admin", "Maker", "Checker", "GeneralChecker"));
-        a.AddPolicy("AdmViwChk", b => b.RequireRole("SuperAdmin", "Admin", "Viewer", "Checker", "GeneralChecker"));
+        a.AddPolicy("AdmMak", b => b.RequireClaim("client_type", "admin").RequireRole("SuperAdmin", "Admin", "Maker"));
+        a.AddPolicy("AdmChk", b => b.RequireClaim("client_type", "admin").RequireRole("SuperAdmin", "Admin", "Checker", "GeneralChecker"));
+        a.AddPolicy("AdmMakChk", b => b.RequireClaim("client_type", "admin").RequireRole("SuperAdmin", "Admin", "Maker", "Checker", "GeneralChecker"));
+        a.AddPolicy("AdmViwChk", b => b.RequireClaim("client_type", "admin").RequireRole("SuperAdmin", "Admin", "Viewer", "Checker", "GeneralChecker"));
       });
       return auth;
     }
@@ -335,7 +328,7 @@ namespace CompAuthApi.Core.Startup
       services.AddEndpointsApiExplorer();
       services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
       services.AddScoped<IQrCodeRepository, QrCodeRepository>();
-      services.AddScoped<IAuthRepository, AuthRepository>();
+
       services.AddScoped<IGeoFenceService, GeoFenceService>();
       services.AddTransient<IUnitOfWork, UnitOfWork>();
 

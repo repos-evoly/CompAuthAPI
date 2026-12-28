@@ -12,7 +12,7 @@ namespace CompAuthApi.Endpoints
     {
         public void RegisterEndpoints(WebApplication app)
         {
-            var roles = app.MapGroup("/api/roles").RequireAuthorization("requireAuthUser");
+            var roles = app.MapGroup("/api/roles").RequireAuthorization("AdminSession");
 
             roles.MapGet("/", GetAll)
                 .WithName("GetRoles")

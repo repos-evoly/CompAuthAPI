@@ -12,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection;
 using OtpNet;
 
 namespace CompAuthApi.Tests;
@@ -20,11 +21,12 @@ public sealed class MobileAccessLoginTests
 {
     private const string Secret = "JBSWY3DPEHPK3PXP";
     private static readonly IConfiguration Config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
-        ["Jwt:Key"] = new string('x', 64), ["Jwt:Issuer"] = "test", ["Jwt:Audience"] = "test"
+        ["COMPGATE_API_BASE_URL"] = "http://gate.example.test/compgateapi/",
+        ["Jwt:PrivateKeyPem"] = System.Security.Cryptography.RSA.Create(2048).ExportPkcs8PrivateKeyPem(), ["Jwt:Issuer"] = "test", ["Jwt:Audience"] = "test"
     }).Build();
 
     [Fact]
-    public async Task PasswordLoginWorksWhenOffAndInvalidPasswordStillFails()
+    public async Task PasswordAloneNeverIssuesSessionEvenWhenGlobalSwitchIsOff()
     {
         await using var f = await Prepare(false);
         using var challenges = new Challenges();
@@ -32,9 +34,9 @@ public sealed class MobileAccessLoginTests
         Assert.False(Json(failed).TryGetProperty("accessToken", out _));
         Assert.Empty(await f.Db.DeviceSessions.ToListAsync());
         var result = Json(await Login(f, challenges));
-        Assert.False(string.IsNullOrWhiteSpace(result.GetProperty("accessToken").GetString()));
-        Assert.False(string.IsNullOrWhiteSpace(result.GetProperty("deviceSessionToken").GetString()));
-        Assert.False((await f.Db.DeviceSessions.SingleAsync()).ApprovedDeviceAuthenticated);
+        Assert.False(result.TryGetProperty("accessToken", out _));
+        Assert.Empty(await f.Db.UserSessions.ToListAsync());
+        Assert.Empty(await f.Db.DeviceSessions.ToListAsync());
     }
 
     [Fact]
@@ -66,8 +68,12 @@ public sealed class MobileAccessLoginTests
         Assert.False(login.TryGetProperty("accessToken", out _));
         Assert.Empty(await f.Db.DeviceSessions.ToListAsync());
         if (enableDuringChallenge) await f.SetPolicy(true);
+        await using var services = new ServiceCollection()
+            .AddSingleton<IHttpClientFactory>(new CompanyWebSignInTests.GateStub()).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.SetEndpoint(new Endpoint(null, new EndpointMetadataCollection(new MobileAuthEndpoints.CompanySignIn()), "mobile"));
         var result = await MobileAuthEndpoints.VerifyTwoFactor(f.Db, Config, new Geo(), challenges.Service,
-            f.Service, new DefaultHttpContext(), new MobileVerifyTwoFactorDto {
+            f.Service, context, new MobileVerifyTwoFactorDto {
                 Login = "user42", DeviceId = "phone", Platform = "ios",
                 ChallengeToken = login.GetProperty("challengeToken").GetString()!,
                 Token = new Totp(Base32Encoding.ToBytes(Secret)).ComputeTotp()

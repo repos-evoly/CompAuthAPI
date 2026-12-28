@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CompAuthApi.Data.Models
 {
     [Table("UserSessions")]
+    [Index(nameof(RefreshTokenHash), IsUnique = true)]
     [Index(nameof(SessionId), IsUnique = true, Name = "Unique_UserSession_SessionId")]
     [Index(nameof(DeviceId), Name = "IX_UserSessions_DeviceId")]
     [Index(nameof(UserId), nameof(IsActive), Name = "IX_UserSessions_UserId_IsActive")]
@@ -24,7 +25,14 @@ namespace CompAuthApi.Data.Models
         [Required, MaxLength(64)]
         public string DeviceId { get; set; } = string.Empty;
 
-        public string? RefreshToken { get; set; }
+        public string? RefreshToken { get; set; } // Legacy column, never issue plaintext.
+        [MaxLength(64)] public string? BrowserKeyHash { get; set; }
+        [MaxLength(64)] public string? RefreshTokenHash { get; set; }
+        public DateTimeOffset? MfaVerifiedAt { get; set; }
+        [MaxLength(16)] public string? ClientType { get; set; }
+        [MaxLength(64)] public string? LastIpAddress { get; set; }
+        [MaxLength(64)] public string? RevocationReason { get; set; }
+        public DateTimeOffset? RevokedAt { get; set; }
 
         [MaxLength(64)]
         public string? IpAddress { get; set; }

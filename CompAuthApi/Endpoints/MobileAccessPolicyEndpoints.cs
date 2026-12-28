@@ -16,7 +16,7 @@ public sealed class MobileAccessPolicyEndpoints : IEndpoints
             .RequireAuthorization(ServiceAuthenticationDefaults.RequireMobileBffServicePolicy)
             .RequireRateLimiting("mobile-auth-sensitive");
         var admin = app.MapGroup("/api/settings/mobile-access")
-            .RequireAuthorization("requireAuthUser")
+            .RequireAuthorization("AdminSession")
             .RequireAuthorization(policy => policy.RequireRole("Admin"));
         admin.MapGet("", Read);
         admin.MapPut("", Update);

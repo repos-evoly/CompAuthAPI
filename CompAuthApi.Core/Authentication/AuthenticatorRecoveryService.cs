@@ -164,7 +164,7 @@ public sealed partial class AuthenticatorRecoveryService
     private async Task RevokeUserSessionsAsync(CompAuthApiDbContext db, int userId)
     {
         var sessions = await db.UserSessions.Where(s => s.UserId == userId && s.IsActive).ToListAsync();
-        foreach (var session in sessions) { session.IsActive = false; session.RefreshToken = null; session.LoggedOutAt = clock.GetUtcNow(); }
+        foreach (var session in sessions) { session.IsActive = false; session.RefreshToken = null; session.RefreshTokenHash = null; session.RevokedAt = clock.GetUtcNow(); session.RevocationReason = "credentials_changed"; session.LoggedOutAt = clock.GetUtcNow(); }
         var devices = await db.DeviceSessions.Where(s => s.AuthUserId == userId && s.RevokedAt == null).ToListAsync();
         foreach (var session in devices) session.RevokedAt = clock.GetUtcNow();
         var grants = await db.AuthenticatorActionGrants.Where(g => g.UserId == userId && g.ConsumedUtc == null).ToListAsync();
