@@ -326,6 +326,22 @@ public sealed class CompanyWebSignInTests
         }
     }
 
+    [Fact]
+    public async Task Transaction_requires_fresh_code_and_limits_failures_across_challenges()
+    {
+        await using var test = await Fixture.Create();
+        var service = new CompAuthApi.Core.Authentication.AuthenticatorRecoveryService(test.Db);
+        var code = test.Code(0);
+        Assert.True(await service.ConsumeLoginCodeAsync(42, code, false));
+        Assert.Equal(422, await service.ConsumeTransactionCodeAsync(42, code));
+        var other = test.Code(-1);
+        Assert.Equal(204, await service.ConsumeTransactionCodeAsync(42, other));
+        Assert.Equal(422, await service.ConsumeTransactionCodeAsync(42, other));
+        Assert.Equal(422, await service.ConsumeTransactionCodeAsync(42, "oops"));
+        Assert.Equal(422, await service.ConsumeTransactionCodeAsync(42, null));
+        Assert.Equal(429, await service.ConsumeTransactionCodeAsync(42, test.Code(1)));
+    }
+
     private sealed class Fixture(MobileAccessPolicyTests.Fixture database) : IAsyncDisposable
     {
         private DateTime codeTime;

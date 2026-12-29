@@ -26,6 +26,7 @@ namespace CompAuthApi.Endpoints
 {
     public class AuthEndpoints : IEndpoints
     {
+        public sealed record TransactionCode(string? Code);
         private const string SessionIdClaimType = "sessionId";
         private const string SessionCookieName = "authSessionId";
         private const string DeviceCookieName = "authDeviceId";
@@ -63,6 +64,19 @@ namespace CompAuthApi.Endpoints
             company.MapPost("/verify-2fa", VerifyTwoFactorAuthentication);
             company.MapPost("/verify-initial-2fa", VerifyInitialTwoFactorSetup);
             auth.MapPost("/logout", Logout).WithMetadata(new SessionLogout()).RequireAuthorization("requireAuthUser");
+            auth.MapPost("/verify-transaction-2fa", async (HttpContext ctx, CompAuthApiDbContext db, TransactionCode dto) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                if (!int.TryParse(ctx.User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ||
+                    ctx.User.FindFirstValue("client_type") is not ("web" or "mobile"))
+                    return Results.Unauthorized();
+                var status = await new AuthenticatorRecoveryService(db).ConsumeTransactionCodeAsync(id, dto.Code);
+                ctx.Items["SecurityEvent"] = status switch
+                {
+                    204 => "TX_2FA_ACCEPTED", 429 => "TX_2FA_LIMIT", _ => "TX_2FA_REJECTED"
+                };
+                return Results.StatusCode(status);
+            }).RequireAuthorization("requireAuthUser");
             auth.MapPost("/session/heartbeat", Heartbeat).RequireAuthorization("requireAuthUser");
             auth.MapGet("/session/validate", (HttpContext context) =>
             {
