@@ -12,6 +12,7 @@ namespace CompAuthApi.Core.Startup
     private static readonly string[] _skipPrefixes = new[]
     {
       "/swagger",
+      "/api/auth/verify-transaction-2fa",
       "/notificationHub",
       "/api/service-auth",
       "/api/settings/mobile-access",

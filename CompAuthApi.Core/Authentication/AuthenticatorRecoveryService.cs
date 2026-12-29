@@ -195,6 +195,21 @@ public sealed partial class AuthenticatorRecoveryService
         return new SetupSecret(user.Email, user.UserSecurity.TwoFactorSecretKey);
     });
 
+    // Share the used-step ledger with login and recovery. A fresh challenge
+    // cannot reset the per-user failure budget.
+    public Task<int> ConsumeTransactionCodeAsync(int userId, string? code) => Transaction(async db =>
+    {
+        var key = "transaction:" + userId;
+        if (!await Allow(db, key, 3)) return 429;
+        var user = await db.Users.Include(u => u.UserSecurity).SingleOrDefaultAsync(u => u.Id == userId);
+        if (user?.Active != true || user.UserSecurity?.IsTwoFactorEnabled != true ||
+            code?.Length != 6 || !code.All(char.IsAsciiDigit) ||
+            !await Consume(db, user, code, "transaction")) return 422;
+
+        db.PasswordRecoveryThrottles.Local.Single(r => r.KeyHash == Hash(key)).AttemptCount = 0;
+        return 204;
+    });
+
     public Task<bool> ConsumeLoginCodeAsync(int userId, string code, bool initial) => Transaction(async db =>
     {
         var user = await db.Users.Include(u => u.UserSecurity).SingleOrDefaultAsync(u => u.Id == userId);
